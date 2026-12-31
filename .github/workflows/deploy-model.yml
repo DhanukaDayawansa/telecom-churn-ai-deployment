@@ -1,0 +1,244 @@
+
+name: Azure ML - Deploy Approved Model
+
+on:
+  workflow_dispatch:
+    inputs:
+      model_version:
+        description: "Approved Azure ML model version"
+        required: true
+        default: "2"
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: telecom-churn-deployment
+  cancel-in-progress: false
+
+env:
+  AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+  AZURE_ML_WORKSPACE: ${{ vars.AZURE_ML_WORKSPACE }}
+  AZURE_MODEL_NAME: ${{ vars.AZURE_MODEL_NAME }}
+  MODEL_VERSION: ${{ inputs.model_version }}
+
+jobs:
+  verify-approved-model:
+    name: Verify Model Deployment Eligibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate with Azure using OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Install Azure ML CLI
+        run: |
+          az extension add --name ml --yes
+
+      - name: Validate model version
+        run: |
+          python - <<'PY'
+          import os
+          import re
+
+          version = os.environ["MODEL_VERSION"]
+
+          if not re.fullmatch(r"[1-9][0-9]*", version):
+              raise SystemExit("Invalid model version")
+
+          print("Requested model version:", version)
+          PY
+
+      - name: Retrieve registered model metadata
+        run: |
+          mkdir -p artifacts/deployment
+
+          az ml model show \
+            --name "$AZURE_MODEL_NAME" \
+            --version "$MODEL_VERSION" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --workspace-name "$AZURE_ML_WORKSPACE" \
+            --output json \
+            > artifacts/deployment/model_metadata.json
+
+      - name: Verify model approval metadata
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          metadata = json.loads(
+              Path(
+                  "artifacts/deployment/model_metadata.json"
+              ).read_text()
+          )
+
+          tags = metadata.get("tags", {})
+          properties = metadata.get("properties", {})
+
+          if metadata.get("name") != os.environ["AZURE_MODEL_NAME"]:
+              raise SystemExit("Unexpected model name")
+
+          if str(metadata.get("version")) != os.environ["MODEL_VERSION"]:
+              raise SystemExit("Unexpected model version")
+
+          if tags.get("approval_status") != "approved":
+              raise SystemExit("Deployment blocked: model not approved")
+
+          if tags.get("quality_gate") != "passed":
+              raise SystemExit("Deployment blocked: quality gate not passed")
+
+          if not properties.get("model_sha256"):
+              raise SystemExit("Deployment blocked: checksum missing")
+
+          if not tags.get("source_pipeline"):
+              raise SystemExit("Deployment blocked: source pipeline missing")
+
+          print("Model approval metadata verified")
+          PY
+
+      - name: Verify source training pipeline
+        run: |
+          SOURCE_JOB=$(python -c \
+            'import json; print(json.load(open("artifacts/deployment/model_metadata.json"))["tags"]["source_pipeline"])')
+
+          STATUS=$(az ml job show \
+            --name "$SOURCE_JOB" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --workspace-name "$AZURE_ML_WORKSPACE" \
+            --query status \
+            --output tsv)
+
+          echo "Source pipeline: $SOURCE_JOB"
+          echo "Pipeline status: $STATUS"
+
+          if [ "$STATUS" != "Completed" ]; then
+            echo "Deployment blocked: source pipeline not completed"
+            exit 1
+          fi
+
+      - name: Download registered model artifacts
+        run: |
+          az ml model download \
+            --name "$AZURE_MODEL_NAME" \
+            --version "$MODEL_VERSION" \
+            --download-path artifacts/deployment/model \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --workspace-name "$AZURE_ML_WORKSPACE"
+
+      - name: Verify quality report and model integrity
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          root = Path("artifacts/deployment/model")
+
+          reports = list(root.rglob("quality_gate_report.json"))
+
+          if len(reports) != 1:
+              raise SystemExit("Deployment blocked: invalid quality report")
+
+          report_path = reports[0]
+          report = json.loads(report_path.read_text())
+
+          if report.get("overall_status") != "PASSED":
+              raise SystemExit("Deployment blocked: quality gate failed")
+
+          if report.get("approved_for_registration") is not True:
+              raise SystemExit("Deployment blocked: model rejected")
+
+          model = (
+              report_path.parent
+              / "approved_model"
+              / "model.joblib"
+          )
+
+          if not model.is_file():
+              raise SystemExit("Deployment blocked: model file missing")
+
+          metadata = json.loads(
+              Path(
+                  "artifacts/deployment/model_metadata.json"
+              ).read_text()
+          )
+
+          expected = metadata["properties"]["model_sha256"].lower()
+          actual = hashlib.sha256(model.read_bytes()).hexdigest()
+
+          if actual != expected:
+              raise SystemExit("Deployment blocked: checksum mismatch")
+
+          policy = json.loads(
+              Path("config/quality_thresholds.json").read_text()
+          )
+
+          metrics = json.loads(
+              (model.parent / "metrics.json").read_text()
+          )
+
+          import math
+
+          for metric, minimum in policy["minimum_metrics"].items():
+              value = metrics.get(metric)
+
+              if (
+                  isinstance(value, bool)
+                  or not isinstance(value, (int, float))
+                  or not math.isfinite(value)
+                  or not 0 <= value <= 1
+                  or value < minimum
+              ):
+                  raise SystemExit(
+                      f"Deployment blocked: {metric} failed policy"
+                  )
+
+          evidence = {
+              "model_name": os.environ["AZURE_MODEL_NAME"],
+              "model_version": os.environ["MODEL_VERSION"],
+              "approval_status": "approved",
+              "quality_gate": "passed",
+              "checksum_verified": True,
+              "model_sha256": actual,
+              "source_pipeline": metadata["tags"]["source_pipeline"],
+              "github_run_id": os.environ["GITHUB_RUN_ID"],
+              "deployment_eligible": True,
+              "endpoint_deployed": False
+          }
+
+          Path(
+              "artifacts/deployment/deployment_verification.json"
+          ).write_text(json.dumps(evidence, indent=2))
+
+          print("MODEL APPROVAL VERIFIED")
+          print("MODEL CHECKSUM VERIFIED")
+          print("QUALITY THRESHOLDS VERIFIED")
+          print("MODEL ELIGIBLE FOR DEPLOYMENT")
+          print("Model version:", os.environ["MODEL_VERSION"])
+          print("SHA256:", actual)
+          PY
+
+      - name: Upload deployment verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-verification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            artifacts/deployment/model_metadata.json
+            artifacts/deployment/deployment_verification.json
+          if-no-files-found: ignore
+          retention-days: 7
