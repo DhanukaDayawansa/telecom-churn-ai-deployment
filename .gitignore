@@ -204,3 +204,6 @@ artifacts/
 
 # IDE settings
 .vscode/
+
+# Raw dataset
+data/telco_churn.csv
