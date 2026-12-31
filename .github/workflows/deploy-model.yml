@@ -23,12 +23,14 @@ env:
   AZURE_ML_WORKSPACE: ${{ vars.AZURE_ML_WORKSPACE }}
   AZURE_MODEL_NAME: ${{ vars.AZURE_MODEL_NAME }}
   MODEL_VERSION: ${{ inputs.model_version }}
+  ENDPOINT_NAME: telecom-churn-endpoint-268319h
+  DEPLOYMENT_NAME: blue
 
 jobs:
   verify-approved-model:
-    name: Verify Model Deployment Eligibility
+    name: Verify and Deploy Approved Model
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     if: github.ref == 'refs/heads/main'
 
     steps:
@@ -143,6 +145,7 @@ jobs:
           python - <<'PY'
           import hashlib
           import json
+          import math
           import os
           from pathlib import Path
 
@@ -191,8 +194,6 @@ jobs:
               (model.parent / "metrics.json").read_text()
           )
 
-          import math
-
           for metric, minimum in policy["minimum_metrics"].items():
               value = metrics.get(metric)
 
@@ -232,13 +233,275 @@ jobs:
           print("SHA256:", actual)
           PY
 
+      - name: Create managed online endpoint
+        run: |
+          EXISTING=$(az ml online-endpoint list \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --workspace-name "$AZURE_ML_WORKSPACE" \
+            --query "[?name=='${ENDPOINT_NAME}'].name | [0]" \
+            --output tsv)
+
+          if [ "$EXISTING" = "$ENDPOINT_NAME" ]; then
+            echo "Endpoint already exists"
+
+            AUTH_MODE=$(az ml online-endpoint show \
+              --name "$ENDPOINT_NAME" \
+              --resource-group "$AZURE_RESOURCE_GROUP" \
+              --workspace-name "$AZURE_ML_WORKSPACE" \
+              --query auth_mode \
+              --output tsv)
+
+            if [ "$AUTH_MODE" != "key" ]; then
+              echo "Deployment blocked: unexpected authentication mode"
+              exit 1
+            fi
+
+          else
+            az ml online-endpoint create \
+              --file deployment/endpoint.yml \
+              --resource-group "$AZURE_RESOURCE_GROUP" \
+              --workspace-name "$AZURE_ML_WORKSPACE"
+          fi
+
+          echo "MANAGED ONLINE ENDPOINT AVAILABLE"
+
+      - name: Deploy approved model
+        run: |
+          EXISTING=$(az ml online-deployment list \
+            --endpoint-name "$ENDPOINT_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --workspace-name "$AZURE_ML_WORKSPACE" \
+            --query "[?name=='${DEPLOYMENT_NAME}'].name | [0]" \
+            --output tsv)
+
+          if [ "$EXISTING" = "$DEPLOYMENT_NAME" ]; then
+            echo "Existing blue deployment detected."
+            echo "Deployment blocked to avoid replacing a live model."
+            exit 1
+          fi
+
+          az ml online-deployment create \
+            --file deployment/deployment.yml \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --workspace-name "$AZURE_ML_WORKSPACE" \
+            --set \
+              model="azureml:${AZURE_MODEL_NAME}:${MODEL_VERSION}" \
+              environment_variables.DEPLOYED_MODEL_VERSION="$MODEL_VERSION" \
+              tags.model_version="$MODEL_VERSION"
+
+          echo "APPROVED MODEL DEPLOYMENT CREATED"
+
+      - name: Verify deployment provisioning status
+        run: |
+          az ml online-deployment show \
+            --name "$DEPLOYMENT_NAME" \
+            --endpoint-name "$ENDPOINT_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --workspace-name "$AZURE_ML_WORKSPACE" \
+            --output json \
+            > artifacts/deployment/deployment_status.json
+
+          python - <<'PY'
+          import json
+
+          with open("artifacts/deployment/deployment_status.json") as f:
+              deployment = json.load(f)
+
+          status = deployment.get("provisioning_state")
+
+          if status != "Succeeded":
+              raise SystemExit(f"Deployment unsuccessful: {status}")
+
+          print("DEPLOYMENT PROVISIONING VERIFIED")
+          PY
+
+      - name: Execute authenticated inference smoke test
+        run: |
+          az ml online-endpoint invoke \
+            --name "$ENDPOINT_NAME" \
+            --deployment-name "$DEPLOYMENT_NAME" \
+            --request-file deployment/sample_request.json \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --workspace-name "$AZURE_ML_WORKSPACE" \
+            > artifacts/deployment/inference_response.json
+
+          cat artifacts/deployment/inference_response.json
+
+      - name: Validate inference response
+        run: |
+          python - <<'PY'
+          import json
+          import math
+          import os
+          from pathlib import Path
+
+          response = json.loads(
+              Path(
+                  "artifacts/deployment/inference_response.json"
+              ).read_text()
+          )
+
+          if isinstance(response, str):
+              response = json.loads(response)
+
+          if response.get("status") != "success":
+              raise SystemExit("Inference failed")
+
+          if response.get("model_name") != os.environ["AZURE_MODEL_NAME"]:
+              raise SystemExit("Unexpected model name")
+
+          if str(response.get("model_version")) != os.environ["MODEL_VERSION"]:
+              raise SystemExit("Unexpected model version")
+
+          predictions = response.get("predictions", [])
+
+          if len(predictions) != 1:
+              raise SystemExit("Unexpected prediction count")
+
+          if response.get("prediction_count") != 1:
+              raise SystemExit("Invalid prediction count")
+
+          for prediction in predictions:
+              probability = prediction.get("churn_probability")
+              retention = prediction.get("retention_probability")
+
+              for value in (probability, retention):
+                  if (
+                      isinstance(value, bool)
+                      or not isinstance(value, (int, float))
+                      or not math.isfinite(value)
+                      or not 0 <= value <= 1
+                  ):
+                      raise SystemExit("Invalid probability")
+
+              if abs(probability + retention - 1) > 0.00001:
+                  raise SystemExit("Inconsistent probabilities")
+
+              label = prediction.get("churn_prediction")
+
+              if isinstance(label, bool) or label not in (0, 1):
+                  raise SystemExit("Invalid churn prediction")
+
+              if prediction.get("risk_level") not in (
+                  "Low", "Medium", "High"
+              ):
+                  raise SystemExit("Invalid risk classification")
+
+          print("AUTHENTICATED INFERENCE VERIFIED")
+          print("MODEL VERSION VERIFIED")
+          print("PREDICTION RESPONSE VERIFIED")
+          PY
+
+      - name: Activate endpoint traffic
+        run: |
+          az ml online-endpoint update \
+            --name "$ENDPOINT_NAME" \
+            --traffic "${DEPLOYMENT_NAME}=100" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --workspace-name "$AZURE_ML_WORKSPACE"
+
+          echo "100% ENDPOINT TRAFFIC ACTIVATED"
+
+      - name: Verify active endpoint
+        run: |
+          az ml online-endpoint show \
+            --name "$ENDPOINT_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --workspace-name "$AZURE_ML_WORKSPACE" \
+            --output json \
+            > artifacts/deployment/endpoint_status.json
+
+          az ml online-endpoint invoke \
+            --name "$ENDPOINT_NAME" \
+            --request-file deployment/sample_request.json \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --workspace-name "$AZURE_ML_WORKSPACE" \
+            > artifacts/deployment/live_inference_response.json
+
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          root = Path("artifacts/deployment")
+
+          endpoint = json.loads(
+              (root / "endpoint_status.json").read_text()
+          )
+
+          deployment_name = os.environ["DEPLOYMENT_NAME"]
+
+          if endpoint.get("provisioning_state") != "Succeeded":
+              raise SystemExit("Endpoint not ready")
+
+          if endpoint.get("traffic", {}).get(deployment_name) != 100:
+              raise SystemExit("Traffic activation failed")
+
+          if endpoint.get("auth_mode") != "key":
+              raise SystemExit("Unexpected authentication mode")
+
+          response = json.loads(
+              (root / "live_inference_response.json").read_text()
+          )
+
+          if isinstance(response, str):
+              response = json.loads(response)
+
+          if response.get("status") != "success":
+              raise SystemExit("Live inference failed")
+
+          if response.get("model_name") != os.environ["AZURE_MODEL_NAME"]:
+              raise SystemExit("Live model name mismatch")
+
+          if str(response.get("model_version")) != os.environ["MODEL_VERSION"]:
+              raise SystemExit("Live model version mismatch")
+
+          if response.get("prediction_count") != 1:
+              raise SystemExit("Live prediction count mismatch")
+
+          evidence_path = root / "deployment_verification.json"
+
+          evidence = json.loads(evidence_path.read_text())
+
+          evidence.update({
+              "endpoint_deployed": True,
+              "endpoint_name": os.environ["ENDPOINT_NAME"],
+              "deployment_name": deployment_name,
+              "authentication_mode": "key",
+              "authenticated_inference_verified": True,
+              "traffic_percentage": 100,
+              "deployment_status": "Succeeded"
+          })
+
+          evidence_path.write_text(
+              json.dumps(evidence, indent=2)
+          )
+
+          print("ENDPOINT DEPLOYMENT SUCCESSFUL")
+          print("AUTHENTICATED LIVE INFERENCE SUCCESSFUL")
+          print("100% TRAFFIC ACTIVATED")
+          PY
+
+      - name: Collect deployment failure diagnostics
+        if: failure()
+        run: |
+          mkdir -p artifacts/deployment
+
+          az ml online-deployment get-logs \
+            --name "$DEPLOYMENT_NAME" \
+            --endpoint-name "$ENDPOINT_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --workspace-name "$AZURE_ML_WORKSPACE" \
+            --lines 100 \
+            > artifacts/deployment/deployment_failure.log 2>&1 || true
+
       - name: Upload deployment verification evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: deployment-verification-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            artifacts/deployment/model_metadata.json
-            artifacts/deployment/deployment_verification.json
+            artifacts/deployment/*.json
+            artifacts/deployment/*.log
           if-no-files-found: ignore
           retention-days: 7

@@ -1,0 +1,22 @@
+
+$schema: https://azuremlschemas.azureedge.net/latest/managedOnlineEndpoint.schema.json
+
+name: telecom-churn-endpoint-268319h
+
+description: >
+  Authenticated managed online endpoint for telecom
+  customer churn prediction using quality-approved
+  machine learning models.
+
+auth_mode: key
+
+public_network_access: enabled
+
+identity:
+  type: system_assigned
+
+tags:
+  project: telecom-churn-ai-deployment
+  environment: development
+  purpose: churn-prediction
+  managed_by: github-actions
