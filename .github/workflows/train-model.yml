@@ -131,6 +131,7 @@ jobs:
           import json
           import hashlib
           import os
+          import subprocess
           from pathlib import Path
 
           root = Path(
@@ -162,11 +163,35 @@ jobs:
 
           checksum = hashlib.sha256(model.read_bytes()).hexdigest()
 
-          version = (
-              os.environ["GITHUB_RUN_ID"]
-              + "-"
-              + os.environ["GITHUB_RUN_ATTEMPT"]
+          # Retrieve existing Azure ML model versions.
+          existing_models = subprocess.check_output(
+              [
+                  "az", "ml", "model", "list",
+                  "--name", os.environ["AZURE_MODEL_NAME"],
+                  "--resource-group", os.environ["AZURE_RESOURCE_GROUP"],
+                  "--workspace-name", os.environ["AZURE_ML_WORKSPACE"],
+                  "--query", "[].version",
+                  "--output", "json"
+              ],
+              text=True
           )
+
+          existing_versions = json.loads(existing_models)
+
+          # Azure ML requires positive integer model versions.
+          numeric_versions = [
+              int(v) for v in existing_versions
+              if str(v).isdigit()
+          ]
+
+          version = str(max(numeric_versions, default=0) + 1)
+
+          # Share the generated version with subsequent workflow steps.
+          with open(os.environ["GITHUB_ENV"], "a") as env_file:
+              env_file.write(f"MODEL_VERSION={version}\n")
+
+          print("Existing model versions:", existing_versions)
+          print("Next model version:", version)
 
           registration = {
               "$schema": "https://azuremlschemas.azureedge.net/latest/model.schema.json",
@@ -184,6 +209,7 @@ jobs:
                   "policy_version": str(report["policy_version"]),
                   "git_commit": os.environ["GITHUB_SHA"],
                   "github_run_id": os.environ["GITHUB_RUN_ID"],
+                  "github_run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
                   "environment": "development"
               },
               "properties": {
@@ -215,6 +241,8 @@ jobs:
 
       - name: Register approved model in Azure ML
         run: |
+          echo "Registering model version: $MODEL_VERSION"
+
           az ml model create \
             --file artifacts/ci/model_registration.yml \
             --resource-group "$AZURE_RESOURCE_GROUP" \
@@ -222,9 +250,11 @@ jobs:
 
       - name: Verify registered model
         run: |
+          echo "Verifying model version: $MODEL_VERSION"
+
           az ml model show \
             --name "$AZURE_MODEL_NAME" \
-            --version "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --version "$MODEL_VERSION" \
             --resource-group "$AZURE_RESOURCE_GROUP" \
             --workspace-name "$AZURE_ML_WORKSPACE" \
             --output json
