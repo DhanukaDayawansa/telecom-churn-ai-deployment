@@ -1,0 +1,239 @@
+
+name: Azure ML - Train and Register Model
+
+on:
+  workflow_dispatch:
+    inputs:
+      quality_policy:
+        description: "Quality gate policy"
+        required: true
+        default: standard
+        type: choice
+        options:
+          - standard
+          - strict-test
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: telecom-churn-training
+  cancel-in-progress: false
+
+env:
+  AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+  AZURE_ML_WORKSPACE: ${{ vars.AZURE_ML_WORKSPACE }}
+  AZURE_MODEL_NAME: ${{ vars.AZURE_MODEL_NAME }}
+
+jobs:
+  train-and-register:
+    name: Train, Evaluate and Register
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate with Azure using OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Install Azure ML CLI
+        run: |
+          az extension add --name ml --yes
+          az version
+
+      - name: Verify Azure ML workspace
+        run: |
+          az ml workspace show \
+            --name "$AZURE_ML_WORKSPACE" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --output table
+
+      - name: Validate training pipeline
+        run: |
+          az ml job validate \
+            --file pipelines/training_pipeline.yml \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --workspace-name "$AZURE_ML_WORKSPACE"
+
+      - name: Submit Azure ML training pipeline
+        id: training
+        env:
+          QUALITY_POLICY: ${{ inputs.quality_policy }}
+        run: |
+          set -euo pipefail
+
+          POLICY="../config/quality_thresholds.json"
+
+          if [ "$QUALITY_POLICY" = "strict-test" ]; then
+            POLICY="../config/quality_thresholds_strict_test.json"
+          fi
+
+          JOB_NAME=$(az ml job create \
+            --file pipelines/training_pipeline.yml \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --workspace-name "$AZURE_ML_WORKSPACE" \
+            --set "inputs.quality_policy.path=$POLICY" \
+            --query name \
+            --output tsv)
+
+          test -n "$JOB_NAME"
+
+          echo "job_name=$JOB_NAME" >> "$GITHUB_OUTPUT"
+          echo "Azure ML job: $JOB_NAME"
+
+      - name: Wait for training pipeline
+        env:
+          JOB_NAME: ${{ steps.training.outputs.job_name }}
+        run: |
+          az ml job stream \
+            --name "$JOB_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --workspace-name "$AZURE_ML_WORKSPACE" || true
+
+          STATUS=$(az ml job show \
+            --name "$JOB_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --workspace-name "$AZURE_ML_WORKSPACE" \
+            --query status \
+            --output tsv)
+
+          echo "Pipeline status: $STATUS"
+
+          if [ "$STATUS" != "Completed" ]; then
+            echo "Pipeline failed. Model registration blocked."
+            exit 1
+          fi
+
+      - name: Download quality-approved artifacts
+        env:
+          JOB_NAME: ${{ steps.training.outputs.job_name }}
+        run: |
+          az ml job download \
+            --name "$JOB_NAME" \
+            --output-name quality_artifacts \
+            --download-path artifacts/ci \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --workspace-name "$AZURE_ML_WORKSPACE"
+
+      - name: Verify quality gate and prepare registration
+        env:
+          JOB_NAME: ${{ steps.training.outputs.job_name }}
+        run: |
+          python - <<'PY'
+          import json
+          import hashlib
+          import os
+          from pathlib import Path
+
+          root = Path(
+              "artifacts/ci/named-outputs/quality_artifacts"
+          )
+
+          report = json.loads(
+              (root / "quality_gate_report.json").read_text()
+          )
+
+          if report.get("overall_status") != "PASSED":
+              raise SystemExit("Quality gate failed")
+
+          if report.get("approved_for_registration") is not True:
+              raise SystemExit("Model registration rejected")
+
+          model = root / "approved_model" / "model.joblib"
+
+          if not model.is_file():
+              raise SystemExit("Approved model missing")
+
+          metrics = json.loads(
+              (root / "approved_model" / "metrics.json").read_text()
+          )
+
+          environment = json.loads(
+              (root / "approved_model" / "environment.json").read_text()
+          )
+
+          checksum = hashlib.sha256(model.read_bytes()).hexdigest()
+
+          version = (
+              os.environ["GITHUB_RUN_ID"]
+              + "-"
+              + os.environ["GITHUB_RUN_ATTEMPT"]
+          )
+
+          registration = {
+              "$schema": "https://azuremlschemas.azureedge.net/latest/model.schema.json",
+              "name": os.environ["AZURE_MODEL_NAME"],
+              "version": version,
+              "type": "custom_model",
+              "path": str(root.resolve()),
+              "description": "CI/CD quality-approved telecom churn model",
+              "tags": {
+                  "project": "telecom-churn-ai-deployment",
+                  "approval_status": "approved",
+                  "quality_gate": "passed",
+                  "source_pipeline": os.environ["JOB_NAME"],
+                  "dataset_version": "1",
+                  "policy_version": str(report["policy_version"]),
+                  "git_commit": os.environ["GITHUB_SHA"],
+                  "github_run_id": os.environ["GITHUB_RUN_ID"],
+                  "environment": "development"
+              },
+              "properties": {
+                  **{
+                      key: str(metrics[key])
+                      for key in [
+                          "accuracy",
+                          "precision",
+                          "recall",
+                          "f1",
+                          "roc_auc"
+                      ]
+                  },
+                  "model_sha256": checksum,
+                  "python_version": environment["python"],
+                  "sklearn_version": environment["scikit-learn"]
+              }
+          }
+
+          Path("artifacts/ci/model_registration.yml").write_text(
+              json.dumps(registration, indent=2)
+          )
+
+          print("QUALITY GATE PASSED")
+          print("Model approved for registration")
+          print("Model version:", version)
+          print("SHA256:", checksum)
+          PY
+
+      - name: Register approved model in Azure ML
+        run: |
+          az ml model create \
+            --file artifacts/ci/model_registration.yml \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --workspace-name "$AZURE_ML_WORKSPACE"
+
+      - name: Verify registered model
+        run: |
+          az ml model show \
+            --name "$AZURE_MODEL_NAME" \
+            --version "${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --workspace-name "$AZURE_ML_WORKSPACE" \
+            --output json
+
+      - name: Upload training evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: training-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/ci/
+          if-no-files-found: ignore
+          retention-days: 7
