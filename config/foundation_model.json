@@ -1,0 +1,27 @@
+
+{
+    "configuration_version": "1.0",
+    "provider": "google",
+    "service": "Gemini API",
+    "model_name": "gemini-3.5-flash-lite",
+    "api_key_environment_variable": "GEMINI_API_KEY",
+    "temperature": 0.2,
+    "max_output_tokens": 2048,
+    "timeout_seconds": 30,
+    "max_retries": 2,
+    "response_mime_type": "application/json",
+    "maximum_recommendations": 3,
+    "risk_thresholds": {
+        "high": 0.7,
+        "medium": 0.4
+    },
+    "security": {
+        "allow_pii": false,
+        "validate_input": true,
+        "validate_output": true,
+        "reject_prompt_injection": true,
+        "enable_fallback": true,
+        "require_human_approval": true,
+        "log_sensitive_data": false
+    }
+}
