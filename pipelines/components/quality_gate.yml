@@ -1,0 +1,32 @@
+
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+
+name: telecom_churn_quality_gate
+display_name: Telecom Churn Model Quality Gate
+version: 1
+type: command
+
+description: >
+  Automatically evaluates model performance against configured
+  acceptance thresholds and rejects models that fail quality checks.
+
+inputs:
+  model_artifacts:
+    type: uri_folder
+
+  quality_policy:
+    type: uri_file
+
+outputs:
+  quality_artifacts:
+    type: uri_folder
+
+code: ../../src
+
+environment: azureml://registries/azureml/environments/sklearn-1.5/versions/58
+
+command: >-
+  python quality_gate.py
+  --artifacts ${{inputs.model_artifacts}}
+  --policy ${{inputs.quality_policy}}
+  --output ${{outputs.quality_artifacts}}

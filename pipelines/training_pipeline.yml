@@ -10,13 +10,19 @@ experiment_name: telecom-churn-training
 description: >
   Automated machine learning pipeline for telecom
   customer churn prediction, including data validation,
-  model training, cross-validation, model selection
-  and MLflow experiment tracking.
+  model training, cross-validation, model selection,
+  MLflow experiment tracking and automated model
+  quality evaluation with acceptance and rejection gates.
 
 inputs:
   raw_data:
     type: uri_file
     path: azureml:telecom-churn-dataset:1
+    mode: ro_mount
+
+  quality_policy:
+    type: uri_file
+    path: ../config/quality_thresholds.json
     mode: ro_mount
 
 outputs:
@@ -25,6 +31,10 @@ outputs:
     mode: rw_mount
 
   training_artifacts:
+    type: uri_folder
+    mode: rw_mount
+
+  quality_artifacts:
     type: uri_folder
     mode: rw_mount
 
@@ -54,3 +64,14 @@ jobs:
 
     outputs:
       model_artifacts: ${{parent.outputs.training_artifacts}}
+
+  quality_gate:
+    type: command
+    component: ./components/quality_gate.yml
+
+    inputs:
+      model_artifacts: ${{parent.jobs.train_model.outputs.model_artifacts}}
+      quality_policy: ${{parent.inputs.quality_policy}}
+
+    outputs:
+      quality_artifacts: ${{parent.outputs.quality_artifacts}}

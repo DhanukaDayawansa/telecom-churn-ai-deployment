@@ -1,0 +1,13 @@
+{
+    "policy_version": "1.0-strict-test",
+    "minimum_metrics": {
+        "accuracy": 0.90,
+        "roc_auc": 0.90,
+        "precision": 0.80,
+        "recall": 0.75,
+        "f1": 0.80
+    },
+    "require_all_metrics": true,
+    "reject_missing_metrics": true,
+    "reject_invalid_metrics": true
+}
