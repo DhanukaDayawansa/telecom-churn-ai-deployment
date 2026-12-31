@@ -1,0 +1,31 @@
+
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+
+name: telecom_churn_model_training
+display_name: Telecom Churn Model Training
+version: 1
+type: command
+
+description: >
+  Trains and compares Logistic Regression,
+  Random Forest and Gradient Boosting models
+  using stratified cross-validation and selects
+  the best model based on ROC AUC.
+
+inputs:
+  validated_data:
+    type: uri_folder
+
+outputs:
+  model_artifacts:
+    type: uri_folder
+
+code: ../../src
+
+environment: azureml://registries/azureml/environments/sklearn-1.5/versions/58
+
+command: >-
+  python train.py
+  --data ${{inputs.validated_data}}
+  --output ${{outputs.model_artifacts}}
+  --enable-mlflow

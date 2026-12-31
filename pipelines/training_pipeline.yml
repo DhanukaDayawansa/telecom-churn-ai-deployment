@@ -1,0 +1,56 @@
+
+$schema: https://azuremlschemas.azureedge.net/latest/pipelineJob.schema.json
+
+type: pipeline
+
+display_name: Telecom Churn Automated Training Pipeline
+
+experiment_name: telecom-churn-training
+
+description: >
+  Automated machine learning pipeline for telecom
+  customer churn prediction, including data validation,
+  model training, cross-validation, model selection
+  and MLflow experiment tracking.
+
+inputs:
+  raw_data:
+    type: uri_file
+    path: azureml:telecom-churn-dataset:1
+    mode: ro_mount
+
+outputs:
+  validation_artifacts:
+    type: uri_folder
+    mode: rw_mount
+
+  training_artifacts:
+    type: uri_folder
+    mode: rw_mount
+
+settings:
+  default_compute: azureml:cpu-training-cluster
+  default_datastore: azureml:workspaceblobstore
+  continue_on_step_failure: false
+  force_rerun: true
+
+jobs:
+  validate_data:
+    type: command
+    component: ./components/validate_data.yml
+
+    inputs:
+      raw_data: ${{parent.inputs.raw_data}}
+
+    outputs:
+      validated_data: ${{parent.outputs.validation_artifacts}}
+
+  train_model:
+    type: command
+    component: ./components/train_model.yml
+
+    inputs:
+      validated_data: ${{parent.jobs.validate_data.outputs.validated_data}}
+
+    outputs:
+      model_artifacts: ${{parent.outputs.training_artifacts}}

@@ -1,0 +1,29 @@
+
+$schema: https://azuremlschemas.azureedge.net/latest/commandComponent.schema.json
+
+name: telecom_churn_data_validation
+display_name: Telecom Churn Data Validation
+version: 1
+type: command
+
+description: >
+  Validates the telecom customer churn dataset,
+  checks data quality and generates a validated
+  dataset with a JSON validation report.
+
+inputs:
+  raw_data:
+    type: uri_file
+
+outputs:
+  validated_data:
+    type: uri_folder
+
+code: ../../src
+
+environment: azureml://registries/azureml/environments/sklearn-1.5/versions/58
+
+command: >-
+  python validate_data.py
+  --data ${{inputs.raw_data}}
+  --output ${{outputs.validated_data}}
