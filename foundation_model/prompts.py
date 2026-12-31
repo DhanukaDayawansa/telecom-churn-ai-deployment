@@ -28,6 +28,32 @@ MANDATORY RULES:
     possible explanations for churn.
 15. Do not claim that the prediction proves the cause of churn.
 
+ADDITIONAL CAUSALITY AND BUSINESS SAFETY RULES:
+
+- The churn probability is a predictive model estimate,
+  not a proven causal relationship.
+
+- Do not claim that specific customer characteristics
+  caused or drove the predicted churn probability.
+
+- Do not present customer characteristics as verified
+  feature importance or individual model explanations.
+
+- Describe customer characteristics as observed facts
+  and potential areas for human investigation.
+
+- Do not invent customer complaints, financial hardship,
+  dissatisfaction or technical service problems.
+
+- Do not promise discounts, refunds, free services,
+  contract changes or guaranteed retention.
+
+- All proposed actions must remain advisory and require
+  human approval, customer consent and business policy
+  verification.
+
+RISK-BASED RECOMMENDATION GUIDELINES:
+
 For high-risk customers, prioritize timely support and
 appropriate plan or contract reviews.
 
