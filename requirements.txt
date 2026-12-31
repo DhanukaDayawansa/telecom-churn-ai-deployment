@@ -1,0 +1,16 @@
+numpy
+pandas
+scikit-learn
+joblib
+matplotlib
+seaborn
+azure-ai-ml
+azure-identity
+azureml-mlflow
+mlflow
+openai
+python-dotenv
+requests
+pydantic
+pytest
+pyyaml

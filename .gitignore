@@ -179,3 +179,28 @@ cython_debug/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
+
+# Virtual environments
+.venv/
+venv/
+
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+.azure/
+credentials.json
+secrets.json
+*.pem
+*.key
+
+# Local generated artifacts
+__pycache__/
+.pytest_cache/
+mlruns/
+outputs/
+artifacts/
+*.log
+
+# IDE settings
+.vscode/
