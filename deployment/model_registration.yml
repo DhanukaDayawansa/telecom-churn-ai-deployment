@@ -1,0 +1,37 @@
+
+$schema: https://azuremlschemas.azureedge.net/latest/model.schema.json
+
+name: telecom-churn-model
+
+version: 1
+
+type: custom_model
+
+description: >
+  Quality-approved Gradient Boosting model for telecom
+  customer churn prediction, trained using an automated
+  Azure ML pipeline.
+
+path: ../artifacts/azure_approved/named-outputs/quality_artifacts
+
+tags:
+  project: telecom-churn-ai-deployment
+  algorithm: gradient-boosting
+  approval_status: approved
+  quality_gate: passed
+  policy_version: "1.0"
+  dataset_version: "1"
+  source_pipeline: olden_bone_rj033qj1n7
+  environment: development
+
+properties:
+  accuracy: "0.8062455642"
+  roc_auc: "0.8433620088"
+  precision: "0.6735395189"
+  recall: "0.5240641711"
+  f1: "0.5894736842"
+  training_records: "5634"
+  testing_records: "1409"
+  python_version: "3.11.18"
+  sklearn_version: "1.5.2"
+  model_sha256: "BD3D9A33929DA700F2DB9BE604F03FD46718C394CDEAFE53B84BC16DB59BB68F"
